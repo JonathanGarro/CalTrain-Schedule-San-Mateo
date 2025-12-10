@@ -1,0 +1,30 @@
+<!-- first_time_setup.html - big, simple, mobile-first -->
+<div class="setup-wizard">
+  <h1>Welcome! 🚂</h1>
+  <p>Let's get your Caltrain display set up</p>
+
+  <div class="step">
+    <h2>1. What's your station?</h2>
+    <select class="big-dropdown">
+      <option>San Francisco</option>
+      <option>San Mateo</option>
+      <!-- ... -->
+    </select>
+  </div>
+
+  <div class="step">
+    <h2>2. Which direction(s)?</h2>
+    <div class="button-group">
+      <button class="toggle-btn active">⬆️ Northbound</button>
+      <button class="toggle-btn active">⬇️ Southbound</button>
+    </div>
+  </div>
+
+  <div class="step">
+    <h2>3. Walking time to station?</h2>
+    <input type="range" min="0" max="30" value="10">
+    <span class="value">10 minutes</span>
+  </div>
+
+  <button class="big-button">Start My Display!</button>
+</div>
