@@ -1,4 +1,8 @@
+# caltrain_display.py
+# display next departing trains - works on both mac (simulation) and raspberry pi (led matrix)
+
 import os
+import sys
 import requests
 from datetime import datetime
 from dotenv import load_dotenv
@@ -6,16 +10,71 @@ from google.transit import gtfs_realtime_pb2
 import zipfile
 import io
 import csv
+import time
 
+# load environment variables
 load_dotenv()
 API_TOKEN = os.getenv('API_TOKEN_511')
 
-# san mateo station ids (both directions)
-STATION_IDS = ["70261", "70262"]
+# san mateo station ids (both directions) - CORRECTED
+STATION_IDS = ["70091", "70092"]
 
 # cache for trip route data
 TRIP_ROUTES = {}
 ROUTE_NAMES = {}
+
+# try to import rgb matrix library (only available on raspberry pi)
+try:
+    from rgbmatrix import RGBMatrix, RGBMatrixOptions, graphics
+    HAS_MATRIX = True
+except ImportError:
+    HAS_MATRIX = False
+    print("running in simulation mode (no led matrix detected)")
+    print()
+
+
+class TrainDisplay:
+    def __init__(self, simulate=False):
+        self.simulate = simulate or not HAS_MATRIX
+
+        if not self.simulate:
+            # configure the matrix
+            options = RGBMatrixOptions()
+            options.rows = 32
+            options.cols = 64
+            options.chain_length = 1
+            options.parallel = 1
+            options.hardware_mapping = 'adafruit-hat'
+
+            self.matrix = RGBMatrix(options=options)
+            self.canvas = self.matrix.CreateFrameCanvas()
+            self.font = graphics.Font()
+            self.font.LoadFont("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+
+    def clear(self):
+        """clear the display"""
+        if self.simulate:
+            print("\n" + "=" * 60)
+            print("CALTRAIN DEPARTURES - SAN MATEO")
+            print("=" * 60)
+        else:
+            self.canvas.Clear()
+
+    def draw_text(self, x, y, text, color=(255, 255, 255)):
+        """draw text at position with color"""
+        if self.simulate:
+            print(f"  {text}")
+        else:
+            r, g, b = color
+            text_color = graphics.Color(r, g, b)
+            graphics.DrawText(self.canvas, self.font, x, y, text_color, text)
+
+    def show(self):
+        """update the display"""
+        if self.simulate:
+            print("=" * 60)
+        else:
+            self.canvas = self.matrix.SwapOnVSync(self.canvas)
 
 
 def download_gtfs_schedule():
@@ -29,16 +88,13 @@ def download_gtfs_schedule():
     response = requests.get(url, params=params)
     response.raise_for_status()
 
-    # the response is a zip file
     z = zipfile.ZipFile(io.BytesIO(response.content))
 
-    # parse trips.txt to map trip_id to route_id
     with z.open('trips.txt') as f:
         reader = csv.DictReader(io.TextIOWrapper(f, 'utf-8'))
         for row in reader:
             TRIP_ROUTES[row['trip_id']] = row['route_id']
 
-    # parse routes.txt to map route_id to route name/type
     with z.open('routes.txt') as f:
         reader = csv.DictReader(io.TextIOWrapper(f, 'utf-8'))
         for row in reader:
@@ -48,25 +104,27 @@ def download_gtfs_schedule():
             }
 
 
-def get_train_type(trip_id):
-    """determine train type from trip and route data"""
+def get_train_type_short(trip_id):
+    """get abbreviated train type for display"""
     if trip_id not in TRIP_ROUTES:
-        return "unknown"
+        return "?"
 
     route_id = TRIP_ROUTES[trip_id]
     if route_id not in ROUTE_NAMES:
-        return "unknown"
+        return "?"
 
     route_info = ROUTE_NAMES[route_id]
-    long_name = route_info['long_name'].lower()
+    short_name = route_info['short_name'].lower()
 
-    # determine type based on route long name
-    if 'local' in long_name:
-        return "local"
-    elif 'limited' in long_name:
-        return "limited"
-    elif 'baby bullet' in long_name or 'bullet' in long_name:
-        return "baby bullet"
+    # determine type based on route short name
+    if 'local' in short_name:
+        return "Local"
+    elif 'limited' in short_name:
+        return "Ltd"
+    elif 'express' in short_name:
+        return "Express"
+    elif 'south county' in short_name:
+        return "SoCo"
     else:
         return route_info['short_name']
 
@@ -82,42 +140,14 @@ def get_trip_updates():
     response = requests.get(url, params=params)
     response.raise_for_status()
 
-    # parse protobuf format
     feed = gtfs_realtime_pb2.FeedMessage()
     feed.ParseFromString(response.content)
 
     return feed
 
 
-def debug_all_san_mateo_stops():
-    """show all san mateo stops in the feed regardless of time"""
-    feed = get_trip_updates()
-    current_time = datetime.now().timestamp()
-
-    print("all san mateo stops in feed:")
-    print("=" * 60)
-
-    for entity in feed.entity:
-        if entity.HasField('trip_update'):
-            trip = entity.trip_update
-
-            for stop_time_update in trip.stop_time_update:
-                if stop_time_update.stop_id in STATION_IDS:
-                    trip_id = trip.trip.trip_id
-                    direction = "northbound" if stop_time_update.stop_id == "70261" else "southbound"
-
-                    if stop_time_update.HasField('departure'):
-                        departure_time = stop_time_update.departure.time
-                        dt = datetime.fromtimestamp(departure_time)
-                        minutes_until = int((departure_time - current_time) / 60)
-                        is_future = "FUTURE" if departure_time > current_time else "PAST"
-
-                        print(
-                            f"{direction} - trip {trip_id} - {dt.strftime('%I:%M %p')} ({minutes_until} min) [{is_future}]")
-
-
-def get_next_departure():
-    """get next departing train from san mateo"""
+def get_next_departures(max_trains=3):
+    """get next departing trains from san mateo"""
     feed = get_trip_updates()
     current_time = datetime.now().timestamp()
 
@@ -128,62 +158,85 @@ def get_next_departure():
             trip = entity.trip_update
 
             for stop_time_update in trip.stop_time_update:
-                # check if this stop is san mateo (either direction)
                 if stop_time_update.stop_id in STATION_IDS:
                     if stop_time_update.HasField('departure'):
                         departure_time = stop_time_update.departure.time
 
-                        # only include future departures
                         if departure_time > current_time:
-                            # determine direction based on stop id
-                            direction = "northbound" if stop_time_update.stop_id == "70261" else "southbound"
+                            direction = "NB" if stop_time_update.stop_id == "70091" else "SB"
                             trip_id = trip.trip.trip_id
 
                             departures.append({
                                 'trip_id': trip_id,
-                                'train_type': get_train_type(trip_id),
+                                'train_type': get_train_type_short(trip_id),
                                 'direction': direction,
                                 'departure_time': departure_time,
                                 'minutes_until': int((departure_time - current_time) / 60)
                             })
 
-    # sort by departure time
     departures.sort(key=lambda x: x['departure_time'])
+    return departures[:max_trains]
 
-    return departures[:5] if departures else []
+
+def display_trains(display, trains):
+    """display trains on the matrix"""
+    display.clear()
+
+    if not trains:
+        display.draw_text(2, 10, "No trains")
+        display.draw_text(2, 20, "scheduled")
+        display.show()
+        return
+
+    # for 64x32 matrix, show 3 trains with compact layout
+    y_positions = [8, 18, 28]
+
+    for i, train in enumerate(trains[:3]):
+        if i >= len(y_positions):
+            break
+
+        y = y_positions[i]
+        dt = datetime.fromtimestamp(train['departure_time'])
+
+        # format: "NB Local 2:53p 20m"
+        time_str = dt.strftime('%I:%M').lstrip('0')
+        line = f"{train['direction']} {train['train_type']} {time_str} {train['minutes_until']}m"
+
+        # color coding based on time
+        if train['minutes_until'] < 10:
+            color = (255, 0, 0)  # red - leave now
+        elif train['minutes_until'] < 20:
+            color = (255, 255, 0)  # yellow - start wrapping up
+        else:
+            color = (0, 255, 0)  # green - plenty of time
+
+        display.draw_text(2, y, line, color)
+
+    display.show()
 
 
 def main():
+    """main loop"""
+    print("loading gtfs schedule data...")
+    download_gtfs_schedule()
+    print(f"loaded {len(TRIP_ROUTES)} trips")
+    print()
+
+    # create display (will auto-detect if on raspberry pi)
+    display = TrainDisplay()
+
     try:
-        print("downloading gtfs schedule data...")
-        download_gtfs_schedule()
-        print(f"loaded {len(TRIP_ROUTES)} trips and {len(ROUTE_NAMES)} routes")
-        print()
+        while True:
+            trains = get_next_departures(max_trains=3)
+            display_trains(display, trains)
 
-        print(f"current time: {datetime.now().strftime('%I:%M %p')}")
-        print()
+            # refresh every 2 minutes
+            time.sleep(120)
 
-        debug_all_san_mateo_stops()
-        print()
-
-        next_trains = get_next_departure()
-
-        if next_trains:
-            print("next trains departing from san mateo:")
-            print("-" * 50)
-            for train in next_trains:
-                dt = datetime.fromtimestamp(train['departure_time'])
-                print(f"{train['direction']} - {train['train_type']}")
-                print(f"trip: {train['trip_id']}")
-                print(f"departs: {dt.strftime('%I:%M %p')} (in {train['minutes_until']} min)")
-                print()
-        else:
-            print("no upcoming departures found")
-
-    except Exception as e:
-        print(f"error fetching data: {e}")
-        import traceback
-        traceback.print_exc()
+    except KeyboardInterrupt:
+        print("\nstopping display")
+        if not display.simulate:
+            display.matrix.Clear()
 
 
 if __name__ == "__main__":
